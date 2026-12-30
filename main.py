@@ -3,22 +3,31 @@
 import gc
 import os
 from _collections import defaultdict, deque
-from _operator import ge, ne
+from _operator import ge, is_not, ne
 from itertools import compress, repeat
 
 
-VERTICES = [str(i).encode() for i in range(4000)]
+# Reuse edge indices across graphs. Each map or compress consuming this
+# list also has an input of length m, so it stops at the current graph.
+INDICES = []
 
 
 def edge_order(n, m, raw, left, right, groups):
     """Yield index batches with either one shared weight or a weight array."""
-    sample = raw[::max(1, m // 384)]
-    if len(set(sample)) * 4 < len(sample) * 3:
+    step = max(1, m // 256)
+    sample = raw[::step]
+    distinct = len(set(sample))
+    if distinct == 1 and raw.count(raw[0]) == m:
+        yield range(m), int(raw[0]), None
+        return
+    if len(INDICES) < m:
+        INDICES.extend(range(len(INDICES), m))
+    if distinct * 4 < len(sample) * 3:
         # Group equal decimals before converting to integers. Consume the
         # appends in C without retaining their return values.
         buckets = defaultdict(list)
         targets = map(buckets.__getitem__, raw)
-        deque(map(list.append, targets, range(m)), maxlen=0)
+        deque(map(list.append, targets, INDICES), maxlen=0)
         for w in sorted(buckets, key=int):
             yield buckets[w], int(w), None
         return
@@ -26,42 +35,63 @@ def edge_order(n, m, raw, left, right, groups):
     weights = list(map(int, raw))
     if m >= 4 * n:
         # The sample determines only the partition, never which edges to keep.
-        sample = sorted(map(int, sample))
-        pivot = sample[len(sample) * 3 * n // (2 * m)]
-        light = list(compress(range(m), map(ge, repeat(pivot), weights)))
+        sample = sorted(weights[::step])
+        target = 5 * n // 4 if m < 7 * n else 2 * n
+        pivot = sample[len(sample) * target // m]
+        light = list(compress(INDICES, map(ge, repeat(pivot), weights)))
         light.sort(key=weights.__getitem__)
         yield light, 0, weights
-        # After the light edges, only edges crossing components still matter.
-        heavy = [i for i, w in enumerate(weights)
-                 if w > pivot and groups[left[i]] is not groups[right[i]]]
+        # Every processed edge is now internal. Distinct defaults retain
+        # edges between unseen vertices, including harmless self-loops.
+        get = groups.get
+        crossing = map(is_not, map(get, left), map(get, right, repeat(False)))
+        heavy = list(compress(INDICES, crossing))
         heavy.sort(key=weights.__getitem__)
         yield heavy, 0, weights
     else:
-        yield sorted(range(m), key=weights.__getitem__), 0, weights
+        order = INDICES[:m]
+        order.sort(key=weights.__getitem__)
+        yield order, 0, weights
 
 
 def merge_groups(n, m, fields):
     # Decimal vertex names are canonical. Map each directly to its component.
     left = fields[::3]
     right = fields[1::3]
-    groups = {v: [v] for v in VERTICES[:n]}
+    groups = {}
+    get = groups.get
     total = 0
+    # Missing entries represent singletons until their first real union.
     for order, value, weights in edge_order(n, m, fields[2::3], left, right, groups):
         for i in order:
-            a = groups[left[i]]
-            b = groups[right[i]]
-            if a is b:
+            u = left[i]
+            v = right[i]
+            a = get(u)
+            b = get(v)
+            if a is None:
+                if u == v:
+                    continue
+                if b is None:
+                    groups[u] = groups[v] = a = [u, v]
+                else:
+                    groups[u] = a = b
+                    b.append(u)
+            elif a is b:
                 continue
-            # Move only the smaller side. Each moved vertex at least
-            # doubles its component size, so it moves at most log2(n) times.
-            if len(a) < len(b):
-                a, b = b, a
+            elif b is None:
+                groups[v] = a
+                a.append(v)
+            else:
+                # Relabel the smaller component. Each moved vertex at
+                # least doubles the size of its component.
+                if len(a) < len(b):
+                    a, b = b, a
+                a.extend(b)
+                for vertex in b:
+                    groups[vertex] = a
             total += value if weights is None else weights[i]
-            a.extend(b)
             if len(a) == n:
                 return total
-            for v in b:
-                groups[v] = a
     return -1
 
 
@@ -73,37 +103,28 @@ def mst(n, m, fields):
     if n == 2:
         crossing = map(ne, fields[::3], fields[1::3])
         return min(map(int, compress(fields[2::3], crossing)), default=-1)
-    if m >= 2 * n:
+    if m >= n:
         return merge_groups(n, m, fields)
 
-    # With exactly n-1 edges, every edge must be used, in any order.
-    weights = list(map(int, fields[2::3]))
-    left = list(map(int, fields[::3]))
-    right = list(map(int, fields[1::3]))
-    order = range(m) if m == n - 1 else sorted(range(m), key=weights.__getitem__)
-    # A root stores its negative size. Attaching the smaller tree to the
-    # larger bounds the height by floor(log2(n)).
-    parent = [-1] * n
-    total = 0
-    for i in order:
-        u = left[i]
-        v = right[i]
-        while (a := parent[u]) >= 0:
-            u = a
-        while (b := parent[v]) >= 0:
-            v = b
-        if u == v:
-            continue
-        total += weights[i]
-        if a + b == -n:
-            return total
-        if a < b:
-            parent[u] = a + b
-            parent[v] = u
-        else:
-            parent[v] = a + b
-            parent[u] = v
-    return -1
+    # At n-1 edges, any cycle rules out a tree. Otherwise all edges count.
+    left = map(int, fields[::3])
+    right = map(int, fields[1::3])
+    # All links come from this one list, so each vertex has a unique
+    # representative object. Shorten paths by skipping alternate parents.
+    parent = list(range(n))
+    for u, v in zip(left, right):
+        u = parent[u]
+        v = parent[v]
+        while (a := parent[u]) is not u:
+            parent[u] = parent[a]
+            u = parent[u]
+        while (b := parent[v]) is not v:
+            parent[v] = parent[b]
+            v = parent[v]
+        if u is v:
+            return -1
+        parent[u] = v
+    return sum(map(int, fields[2::3]))
 
 
 def solve(source):

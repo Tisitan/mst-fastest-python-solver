@@ -17,18 +17,20 @@ disconnected graph.
 ## Algorithm
 
 Kruskal's algorithm accepts an edge only if it joins different components.
-Sparse graphs use parent trees with union by size. Denser graphs map vertex
-names directly to member lists and relabel the smaller component on each
-merge. Each relabeled vertex at least doubles its component size.
+The solver creates a component list when a vertex first joins another
+vertex. When two lists merge, only the smaller list's vertices need new
+labels. Each relabeled vertex at least doubles its component size.
 
 A weight sample guides sorting. Repeated weights can share buckets. On dense
 graphs the solver can sort light edges first, then sort only heavier edges
 that still cross components. An edge inside a component can never join two
 components later. Even a poor sample preserves the exact result.
 
-For a graph with `M = N - 1`, connectivity alone suffices since every edge
-must belong to the tree. Worst-case work is O(M log M + N log N) per graph
-with O(M + N) working space under the contest bounds.
+For `M = N - 1`, the solver checks for cycles in input order using parent
+trees with path halving. A cycle means the graph is disconnected. Otherwise
+every edge belongs to the tree, so the solver sums all weights.
+The solver reuses edge indices across graphs, keeping at most as many
+indices as there are edges in the largest graph seen so far.
 
 ## Local grading
 
